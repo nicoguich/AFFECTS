@@ -60,6 +60,43 @@ bool newMessage = false;
 
 uint32_t temps = 0;
 boolean marche = 0;
+// ============================================================
+// ==============  TRANSITION ENTRE LES MODES  ================
+// ============================================================
+// Passer d'un mode a l'autre d'un seul coup est brutal. Pendant la
+// transition, la sortie est un fondu entre la source precedente et
+// le generateur du nouveau mode.
+//   - si on venait de /marche, la source reste VIVANTE : l'oscillation
+//     continue de tourner et s'estompe progressivement ;
+//   - sinon la source est la position FIGEE au moment du changement,
+//     et le nouveau mouvement grandit depuis cet arret.
+// Duree reglable par /transition, 5 s par defaut, 0 = instantane.
+uint32_t transitionMs     = 5000;
+
+// Position visee par le mode 0 : le mode direct ramene toujours le servo
+// au repos, quelle que soit la position atteinte par le mode precedent.
+// La valeur reste soumise aux limites, donc elle est recadree si 90 est
+// en dehors de la plage reglee.
+const float ANGLE_REPOS = 90.0f;
+
+bool     transitionActive = false;
+bool     transitionDeMarche = false;
+bool     transitionVersDirect = false;   // fondu de sortie vers le mode 0
+uint32_t transitionStart  = 0;
+float    transitionFrom   = 90;    // position figee au changement
+float    marcheAngle      = 90;    // position produite par /marche
+
+void demarrerTransition(float depuis, bool venaitDeMarche) {
+  if (transitionMs == 0) { transitionActive = false; return; }
+  transitionFrom      = depuis;
+  transitionDeMarche  = venaitDeMarche;
+  transitionStart      = millis();
+  transitionActive     = true;
+  transitionVersDirect = false;
+  Serial.print("[mode] transition de ");
+  Serial.print(transitionMs / 1000.0f, 1); Serial.println(" s");
+}
+
 int angle_min = 90, angle_max = 90;   // <-- utilises UNIQUEMENT par /marche (compat v01)
 boolean cote_gauche = false;
 uint32_t vitesse;
@@ -128,27 +165,56 @@ uint32_t nextJerkTime = 0;
 
 
 // =====================================================================
-// ==================   MESURE BATTERIE LIPO 1S   ======================
+// ====================   MESURE BATTERIE LIPO   =======================
 // =====================================================================
-// Pont diviseur : 10k entre V+ et A0, 28k entre A0 et GND.
-// Rapport = 28 / (10 + 28) = 0.7368  ->  4.20 V batterie = 3.09 V sur A0.
+// ---------------------------------------------------------------------
+//  A REGLER SELON LE ROBOT : 1 pour une batterie 1S, 2 pour une 2S.
+// ---------------------------------------------------------------------
+#define BATTERY_CELLS   1
+// ---------------------------------------------------------------------
+
+// Pont diviseur : R_HAUT entre V+ et A0, R_BAS entre A0 et GND.
+#if BATTERY_CELLS == 1
+  const float BAT_R_HAUT = 10.0f;      // version 1S : 10k
+  const float BAT_R_BAS  = 28.0f;      // version 1S : 28k
+#else
+  // ATTENTION : avec 10k / 28k le rapport vaut 0.737, soit 6.19 V sur A0
+  // a pleine charge. Les entrees de la Teensy 4.0 ne tolerent pas plus de
+  // 3.3 V : ce montage endommage la puce, il ne s'agit pas d'une simple
+  // saturation de mesure. Ces valeurs sont celles de la version 1S.
+  // Correction : remplacer le 10k cote + par du 68k -> 2.45 V a 8.4 V.
+  const float BAT_R_HAUT = 68.0f;      // 68k cote + (etait 10k)
+  const float BAT_R_BAS  = 28.0f;      // 28k cote masse
+#endif
+
 #define BAT_PIN            A0
-const float BAT_DIVIDER  = 28.0f / (10.0f + 28.0f);
-const float BAT_ADC_REF  = 3.30f;      // reference analogique Teensy 4
+const float BAT_DIVIDER  = BAT_R_BAS / (BAT_R_HAUT + BAT_R_BAS);
+const float BAT_ADC_REF  = 3.2f;      // reference analogique Teensy 4
 const float BAT_ADC_MAX  = 4095.0f;    // 12 bits
 const uint32_t BAT_INTERVAL_MS = 1000; // meme rythme que le ping ESP32
+
+// Lissage temporel de la jauge : 1.0 = valeur brute a chaque lecture,
+// 0.05 = tres amorti (constante de temps d'une vingtaine de secondes).
+// A 1.0 la mesure est immediate, mais elle suit aussi les chutes de
+// tension passageres provoquees par le servo : la jauge peut sauter de
+// plusieurs pourcents pendant un mouvement.
+const float BAT_FILTRE = 0.6f;
 
 float    batVoltage   = 0.0f;
 bool     batFirstRead = true;
 uint32_t lastBatSend  = 0;
 
-// Courbe de decharge d'une LiPo 1S au repos, par paliers de 5 %.
+// Courbe de decharge d'une cellule LiPo au repos, par paliers de 5 %.
 // La relation tension/charge n'est pas lineaire : un simple map() donnerait
 // une jauge fausse sur toute la partie centrale du plateau.
-const float BAT_CURVE[21] = {
+// Les seuils sont multiplies par le nombre de cellules a l'usage, ce qui
+// evite d'entretenir deux tables.
+const float BAT_CURVE_CELL[21] = {
   3.27f, 3.61f, 3.69f, 3.71f, 3.73f, 3.75f, 3.77f, 3.79f, 3.80f, 3.82f,
   3.84f, 3.85f, 3.87f, 3.91f, 3.95f, 3.98f, 4.02f, 4.08f, 4.11f, 4.15f, 4.20f
 };
+
+float batSeuil(int i) { return BAT_CURVE_CELL[i] * (float)BATTERY_CELLS; }
 
 
 // =====================================================================
@@ -236,6 +302,8 @@ AudioConnection          patchCord14(freeverb1, 0, mixer2, 0);
 AudioConnection          patchCord15(mixer2, amp1);
 AudioConnection          patchCord16(amp1, 0, i2s1, 0);
 AudioConnection          patchCord17(amp1, 0, i2s1, 1);
+AudioAnalyzePeak         peak1;
+AudioConnection          patchCord18(amp1, 0, peak1, 0);
 AudioControlSGTL5000     sgtl5000_1;     //xy=366,364
 // GUItool: end automatically generated code
 
@@ -282,7 +350,7 @@ void setup() {
   // Butterworth filter, 12 db/octave
   biquad1.setHighpass(0, 200, 0.707);
 
-  AudioMemory(12);
+  AudioMemory(14);
 
   sgtl5000_1.enable();
   sgtl5000_1.volume(0.6);
@@ -315,8 +383,23 @@ void setup() {
   analogWriteFrequency(SERVO2_PIN, SERVO_PWM_HZ);   // sous-module FlexPWM
 
   analogReadResolution(12);
-  analogReadAveraging(16);            // moyennage materiel, reduit le bruit
+  analogReadAveraging(4);             // moyennage materiel : quelques us,
+                                      // supprime le bruit du convertisseur
+                                      // sans introduire de retard
   updateBattery(true);                // amorce le filtre des la mise sous tension
+
+  float vPleineCharge = batSeuil(20) * BAT_DIVIDER;
+  Serial.print("[bat] batterie "); Serial.print(BATTERY_CELLS);
+  Serial.print("S, diviseur "); Serial.print(BAT_DIVIDER, 3);
+  Serial.print(", pleine charge = ");
+  Serial.print(vPleineCharge, 2); Serial.println(" V sur A0");
+
+  // Garde-fou : au-dela de 3.3 V l'entree analogique est hors specification
+  // et la broche peut etre endommagee.
+  if (vPleineCharge > 3.30f) {
+    Serial.println("[bat] *** ALERTE : depasse 3.3 V, pont diviseur inadapte ***");
+    Serial.println("[bat] *** debrancher le pont et corriger les resistances ***");
+  }
 
   loadLimits();                       // lecture EEPROM au demarrage
   initSequenceStorage();              // montage LittleFS + chargement seq1.bin
@@ -340,7 +423,9 @@ void setup() {
 void loop() {
   readSerial1();
   processData();
+  updateLedAudio();   // LED blanches suivant le niveau sonore
   updateMarche();     // ancien mode /marche (compatibilite v01)
+  updateServoHold();  // reprise du mode quand les /servo cessent
   updateServo1();     // generateur de mouvement modes 1 et 2
   sendBattery();      // etat batterie vers l'ESP32, 1 fois par seconde
 }
@@ -352,15 +437,17 @@ void updateMarche() {
 
   if (millis() > temps + vitesse) {
     if (cote_gauche == false) {
-      writeServo1(angle_min);
+      marcheAngle = angle_min;
       cote_gauche = true;
-      temps = millis();
     } else {
-      writeServo1(angle_max);
+      marcheAngle = angle_max;
       cote_gauche = false;
-      temps = millis();
     }
+    temps = millis();
   }
+
+  // pendant la transition, c'est updateServo1 qui ecrit le fondu
+  if (!transitionActive) writeServo1(marcheAngle);
 }
 
 
@@ -447,8 +534,11 @@ float rndf(float a, float b) {
 
 void setServoMode(uint8_t m) {
   if (m == servoMode) return;
+
+  demarrerTransition(lastWritten, marche);
+  if (!transitionActive) marche = false;
+
   servoMode = m;
-  marche = false;
 
   // on repart de la position courante -> pas de saut au changement de mode
   servo1Angle = lastWritten;
@@ -464,6 +554,118 @@ void setServoMode(uint8_t m) {
   nextJerkTime  = millis();
 
   Serial.print("[mode] "); Serial.println(servoMode);
+}
+
+// ============================================================
+// ======  REPRISE DE MAIN TEMPORAIRE PAR /servo  =============
+// ============================================================
+// Pendant un mode automatique (1 ou 2) OU pendant /marche, une commande
+// /servo prend la main. Des que les /servo cessent pendant servoHoldMs,
+// la source precedente reprend la main depuis la position atteinte,
+// sans a-coup.
+// Ni l'intensite des modes ni les parametres de /marche ne sont touches
+// par /servo : la reprise se fait donc a l'identique.
+bool     repriseEnAttente = false;
+uint8_t  modeAvantServo   = MODE_DIRECT;
+bool     marcheAvantServo = false;
+uint32_t servoHoldUntil   = 0;
+uint32_t servoHoldMs      = 1000;
+
+// Appele par chaque /servo : memorise la source a reprendre et repousse
+// l'echeance. La source n'est memorisee qu'une fois, sinon un second
+// /servo l'ecraserait par l'etat direct qu'il vient lui-meme d'installer.
+void armerRepriseServo() {
+  if (!repriseEnAttente) {
+    if (servoMode == MODE_CALME || servoMode == MODE_NERVEUX) {
+      modeAvantServo   = servoMode;
+      marcheAvantServo = false;
+      repriseEnAttente = true;
+    } else if (marche) {
+      marcheAvantServo = true;
+      repriseEnAttente = true;
+    }
+  }
+  if (repriseEnAttente) servoHoldUntil = millis() + servoHoldMs;
+}
+
+void annulerRepriseServo() { repriseEnAttente = false; }
+
+// Reprise immediate, sans fondu, depuis la position atteinte.
+void reprendreModeApresServo() {
+  repriseEnAttente = false;
+
+  if (marcheAvantServo) {
+    // le va-et-vient repart de la position courante et basculera au
+    // prochain intervalle, avec la vitesse et les angles d'origine
+    marche      = true;
+    marcheAngle = lastWritten;
+    cote_gauche = false;
+    temps       = millis();
+    Serial.println("[servo] reprise de /marche");
+    return;
+  }
+
+  // meme re-amorcage que setServoMode, mais sans transition
+  servoMode     = modeAvantServo;
+  servo1Angle   = lastWritten;
+  jerkTarget    = lastWritten;
+  driftValue    = 0;
+  driftTarget   = 0;
+  calmeJoin     = 0;
+  calmeJoinInit = false;
+  phA = rndf(0, TWO_PI);
+  phB = rndf(0, TWO_PI);
+  phC = rndf(0, TWO_PI);
+  nextDriftTime = millis();
+  nextJerkTime  = millis();
+
+  Serial.print("[servo] reprise du mode "); Serial.println(servoMode);
+}
+
+void updateServoHold() {
+  if (!repriseEnAttente) return;
+
+  // un changement de mode explicite, une relecture ou un /marche relance
+  // rendent la reprise caduque
+  if (servoMode != MODE_DIRECT || marche) { repriseEnAttente = false; return; }
+
+  // comparaison signee : resiste au debordement de millis()
+  if ((int32_t)(millis() - servoHoldUntil) < 0) return;
+  reprendreModeApresServo();
+}
+
+// Melange la sortie de /marche et celle du generateur pendant le fondu.
+// servo1Angle reste l'etat interne du generateur : seul l'angle ecrit
+// est mixe, sinon le fondu se reboucleraiit sur lui-meme.
+float sortieAvecTransition() {
+  // Fondu SORTANT : le generateur continue de tourner, mais son amplitude
+  // se resorbe vers la position figee. Le mouvement s'eteint au lieu de
+  // se couper net.
+  if (transitionVersDirect) {
+    float t = (millis() - transitionStart) / (float)transitionMs;
+    if (t >= 1.0f) {
+      t = 1.0f;
+      transitionVersDirect = false;
+      servoMode   = MODE_DIRECT;
+      servo1Angle = transitionFrom;
+      Serial.println("[mode] 0 (direct), repos atteint");
+    }
+    return servo1Angle * (1.0f - t) + transitionFrom * t;
+  }
+
+  if (!transitionActive) return servo1Angle;
+
+  float t = (millis() - transitionStart) / (float)transitionMs;
+  if (t >= 1.0f) {
+    t = 1.0f;
+    transitionActive = false;
+    marche = false;
+    Serial.println("[mode] transition terminee");
+  }
+
+  // source vivante si on venait de /marche, figee sinon
+  float src = transitionDeMarche ? marcheAngle : transitionFrom;
+  return src * (1.0f - t) + servo1Angle * t;
 }
 
 void updateServo1() {
@@ -493,7 +695,7 @@ void updateServo1() {
     default: return;
   }
 
-  writeServo1(servo1Angle);
+  writeServo1(sortieAvecTransition());
 }
 
 
@@ -510,18 +712,18 @@ void updateBattery(bool force) {
   } else {
     // Filtrage lent : le servo provoque des chutes de tension breves qui
     // feraient sauter la jauge de plusieurs pourcents a chaque mouvement.
-    batVoltage += (v - batVoltage) * 0.05f;
+    batVoltage += (v - batVoltage) * BAT_FILTRE;
   }
 }
 
 // Conversion tension -> pourcentage par interpolation dans la courbe.
 int batteryPercent() {
-  if (batVoltage <= BAT_CURVE[0])  return 0;
-  if (batVoltage >= BAT_CURVE[20]) return 100;
+  if (batVoltage <= batSeuil(0))  return 0;
+  if (batVoltage >= batSeuil(20)) return 100;
 
   for (int i = 0; i < 20; i++) {
-    if (batVoltage < BAT_CURVE[i + 1]) {
-      float t = (batVoltage - BAT_CURVE[i]) / (BAT_CURVE[i + 1] - BAT_CURVE[i]);
+    if (batVoltage < batSeuil(i + 1)) {
+      float t = (batVoltage - batSeuil(i)) / (batSeuil(i + 1) - batSeuil(i));
       return (int)((i + t) * 5.0f + 0.5f);
     }
   }
@@ -540,6 +742,7 @@ void sendBattery() {
   Serial1.print(batteryPercent());
   Serial1.print(" ");
   Serial1.println(batVoltage, 2);
+  Serial.println(batVoltage);
 }
 
 
@@ -569,17 +772,19 @@ void recordEvent(uint8_t type, uint8_t a, uint8_t b, uint8_t c) {
 }
 
 // Rejoue un evenement pendant la relecture.
-void fireEvent(const SeqEvent &e) {
-  switch (e.type) {
-    case EV_LED:
-      applyLed(e.a, e.b, e.c);
-      break;
-    case EV_SAMPLE1:
-      if (e.a < sampleCount) playMem1.play(samples[e.a].data);
-      break;
-    case EV_SAMPLE2:
-      if (e.a < sampleCount) playMem2.play(samples[e.a].data);
-      break;
+// Prend un index plutot qu'une reference : l'IDE Arduino insere les
+// prototypes generes avant la definition de SeqEvent, donc ce type ne
+// doit pas apparaitre dans une signature de fonction.
+void fireEvent(uint32_t idx) {
+  if (idx >= seqEventCount) return;
+  uint8_t t = seqEvents[idx].type;
+
+  if (t == EV_LED) {
+    setLedBase(seqEvents[idx].a, seqEvents[idx].b, seqEvents[idx].c);
+  } else if (t == EV_SAMPLE1) {
+    if (seqEvents[idx].a < sampleCount) playMem1.play(samples[seqEvents[idx].a].data);
+  } else if (t == EV_SAMPLE2) {
+    if (seqEvents[idx].a < sampleCount) playMem2.play(samples[seqEvents[idx].a].data);
   }
 }
 
@@ -795,7 +1000,7 @@ void updateReplay(float dt) {
   while (evIdx < seqEventCount &&
          seqEvents[evIdx].frame <= frame &&
          seqEvents[evIdx].frame <  len) {
-    fireEvent(seqEvents[evIdx]);
+    fireEvent(evIdx);
     evIdx++;
   }
 
@@ -823,7 +1028,10 @@ void updateReplay(float dt) {
 // + une derive aleatoire lente lissee par un filtre passe-bas.
 void updateCalme(float dt) {
   float sp   = intensite / 100.0f;            // 0..1
-  float rate = 0.15f + sp * 1.85f;            // facteur global de vitesse
+  // Le terme quartique n'agit qu'en haut de course : le milieu reste
+  // quasi inchange, mais le maximum passe de 2.0 a 5.0.
+  float sp2  = sp * sp;
+  float rate = 0.15f + 1.85f * sp + 3.0f * sp2 * sp2;
 
   // LFO : periodes de base ~11 s / 6.8 s / 32 s (rapport irrationnel)
   phA += dt * rate * (TWO_PI / 11.0f);
@@ -893,13 +1101,13 @@ void updateNerveux(float dt) {
     }
 
     // intervalle entre evenements : lent si calme, tres serre si nerveux
-    float minI = 750.0f - 660.0f * nv;        // 750 ms -> 90 ms
-    float maxI = 1900.0f - 1600.0f * nv;      // 1900 ms -> 300 ms
+    float minI = 750.0f - 700.0f * nv;        // 750 ms -> 50 ms
+    float maxI = 1900.0f - 1750.0f * nv;      // 1900 ms -> 150 ms
     nextJerkTime = now + (uint32_t)rndf(minI, maxI);
   }
 
   // approche tres raide de la cible -> effet "a-coup"
-  float tau   = 0.16f - 0.13f * nv;           // 160 ms -> 30 ms
+  float tau   = 0.16f - 0.145f * nv;          // 160 ms -> 15 ms
   float alpha = 1.0f - expf(-dt / tau);
   servo1Angle += (jerkTarget - servo1Angle) * alpha;
 
@@ -938,8 +1146,14 @@ CommandEntry commandTable[] = {
   { "/vitesse",   ARG_INT,  .intHandler = cmdVitesse },
   { "/nervosite", ARG_INT,  .intHandler = cmdNervosite },
   { "/amplitude", ARG_INT,  .intHandler = cmdAmplitude },
+  { "/transition", ARG_INT, .intHandler = cmdTransition },
+  { "/stop",       ARG_INT, .intHandler = cmdStop },
+  { "/servo_hold",  ARG_INT, .intHandler = cmdServoHold },
   { "/set_limit", ARG_INT,  .intHandler = cmdSetLimit },
   { "/get_limit", ARG_INT,  .intHandler = cmdGetLimit },
+  { "/set_limit_min", ARG_INT, .intHandler = cmdSetLimitMin },
+  { "/set_limit_max", ARG_INT, .intHandler = cmdSetLimitMax },
+  { "/reset_limit",   ARG_INT, .intHandler = cmdResetLimit },
 
   // --- sequenceur ---
   { "/rec",       ARG_INT,  .intHandler = cmdRec },
@@ -965,6 +1179,7 @@ CommandEntry commandTable[] = {
   { "/sample1", ARG_STRING, .stringHandler = handleSample1 },
   { "/sample2", ARG_STRING, .stringHandler = handleSample2 },
   { "/led",  ARG_INT,    .intHandler = led },
+  { "/led_enable", ARG_INT, .intHandler = cmdLedEnable },
 };
 
 
@@ -1035,8 +1250,12 @@ void parseLine(char* line) {
 // =====================================================================
 void cmdServo1(int* args, uint8_t count) {
   if (count < 1) return;
+
+  armerRepriseServo();          // prise de main temporaire si un mode ou /marche tournait
   servoMode = MODE_DIRECT;
   marche = false;
+  transitionActive = false;
+  transitionVersDirect = false;
   servo1Angle = args[0];
   writeServo1(servo1Angle);
 }
@@ -1045,6 +1264,8 @@ void cmdServo2(int* args, uint8_t count) {
   if (count < 1) return;
   writeServo2(args[0]);
   marche = false;
+  transitionActive = false;
+  transitionVersDirect = false;
 }
 
 void marche_auto(int* args, uint8_t count) {
@@ -1065,15 +1286,64 @@ void cmdMode(int* args, uint8_t count) {
   if (count >= 2) intensite = constrain(args[1], 0, 100);
 
   if (m == MODE_DIRECT) {
-    servoMode = MODE_DIRECT;
     marche = false;
-    Serial.println("[mode] 0 (direct)");
+    annulerRepriseServo();
+    transitionActive = false;
+
+    if (servoMode != MODE_DIRECT && transitionMs > 0) {
+      // le generateur continue de tourner, son amplitude se resorbe
+      // progressivement autour de la position de repos
+      transitionVersDirect = true;
+      transitionFrom  = ANGLE_REPOS;
+      transitionStart = millis();
+      Serial.print("[mode] fondu vers repos (");
+      Serial.print(ANGLE_REPOS, 0); Serial.print(" deg) sur ");
+      Serial.print(transitionMs / 1000.0f, 1); Serial.println(" s");
+    } else {
+      servoMode = MODE_DIRECT;
+      transitionVersDirect = false;
+      servo1Angle = ANGLE_REPOS;
+      writeServo1(servo1Angle);
+      Serial.println("[mode] 0 (direct), retour au repos");
+    }
   } else {
     setServoMode(m);
   }
 }
 
 // --- /vitesse <0..100> : vitesse en mode 1, nervosite en mode 2 ---
+// --- /servo_hold <ms> : delai sans /servo avant reprise du mode ---
+void cmdServoHold(int* a, uint8_t n) {
+  if (n < 1) return;
+  servoHoldMs = (uint32_t)constrain(a[0], 100, 30000);
+  Serial.print("[servo_hold] "); Serial.print(servoHoldMs); Serial.println(" ms");
+}
+
+// --- /stop : arret immediat du mouvement, quel que soit le mode ---
+// Fige le servo sur place, sans fondu. Contrairement a /mode 0 il ne
+// ramene pas au repos : la position atteinte est conservee telle quelle.
+void cmdStop(int* args, uint8_t count) {
+  marche               = false;
+  transitionActive     = false;
+  transitionVersDirect = false;
+  servoMode            = MODE_DIRECT;
+  annulerRepriseServo();
+
+  servo1Angle = lastWritten;      // fige exactement la ou il en est
+  writeServo1(servo1Angle);
+
+  Serial.print("[stop] fige a "); Serial.println(servo1Angle, 1);
+}
+
+// --- /transition <secondes> : duree du fondu entre les modes ---
+// 0 rend le changement instantane, comme avant.
+void cmdTransition(int* args, uint8_t count) {
+  if (count < 1) return;
+  int sec = constrain(args[0], 0, 30);
+  transitionMs = (uint32_t)sec * 1000UL;
+  Serial.print("[transition] "); Serial.print(sec); Serial.println(" s");
+}
+
 void cmdVitesse(int* args, uint8_t count) {
   if (count < 1) return;
   intensite = constrain(args[0], 0, 100);
@@ -1113,6 +1383,43 @@ void cmdSetLimit(int* args, uint8_t count) {
   writeServo1(servo1Angle);
 }
 
+// --- /set_limit_min et /set_limit_max ---
+// Apprentissage par demonstration : on amene la tete a la position voulue,
+// puis on capture l'angle courant comme borne. Plus rapide et plus sur que
+// de chercher la valeur numerique a tatons.
+void captureLimit(bool estMin) {
+  int a = (int)lroundf(lastWritten);
+
+  if (estMin) {
+    if (a >= limitMax) {
+      Serial.println("[limit] position >= max actuel, ignore");
+      return;
+    }
+    limitMin = a;
+  } else {
+    if (a <= limitMin) {
+      Serial.println("[limit] position <= min actuel, ignore");
+      return;
+    }
+    limitMax = a;
+  }
+
+  saveLimits();
+  Serial.print("[limit] "); Serial.print(estMin ? "min=" : "max=");
+  Serial.println(a);
+}
+
+// --- /reset_limit : rouvre la course complete ---
+void cmdResetLimit(int* args, uint8_t count) {
+  limitMin = 0;
+  limitMax = 180;
+  saveLimits();
+  Serial.println("[limit] remises au maximum : 0 / 180");
+}
+
+void cmdSetLimitMin(int* args, uint8_t count) { captureLimit(true); }
+void cmdSetLimitMax(int* args, uint8_t count) { captureLimit(false); }
+
 // --- /get_limit : renvoie les limites sur le moniteur serie ---
 void cmdGetLimit(int* args, uint8_t count) {
   Serial.print("[limit] min="); Serial.print(limitMin);
@@ -1125,7 +1432,10 @@ void cmdRec(int* args, uint8_t count) {
 
   if (args[0] != 0) {
     servoMode  = MODE_DIRECT;      // on n'enregistre que le direct /servo1
+    annulerRepriseServo();
     marche     = false;
+  transitionActive = false;
+  transitionVersDirect = false;
     seqLength      = 0;
     seqEventCount  = 0;
     recording      = true;
@@ -1155,7 +1465,10 @@ void cmdPlay(int* args, uint8_t count) {
     playPos   = 0.0f;
     evIdx     = 0;
     stopAtEnd = false;
+    demarrerTransition(lastWritten, marche);
     marche    = false;
+  transitionActive = false;
+  transitionVersDirect = false;
     servoMode = MODE_REPLAY;
     lastServoUpdate = millis();
 
@@ -1251,6 +1564,60 @@ void applyLed(uint8_t r, uint8_t g, uint8_t b) {
   pixels.show();
 }
 
+
+// ============================================================
+// ==========  LED PILOTEES PAR LE NIVEAU AUDIO  ==============
+// ============================================================
+// peak1 est branche sur la sortie de l'ampli : il capte donc tout
+// ce qui sort, samples comme synthetiseur, effets compris.
+// La couleur posee par /led sert de fond ; le blanc audio s'y ajoute
+// par maximum voie par voie, de sorte qu'au silence on retrouve
+// exactement la couleur manuelle.
+bool     ledAudioEnable = true;
+uint8_t  baseR = 0, baseG = 0, baseB = 0;   // couleur posee par /led
+float    audioLevel = 0;
+uint32_t lastLedUpdate = 0;
+const uint32_t LED_PERIOD_MS = 20;
+
+void setLedBase(uint8_t r, uint8_t g, uint8_t b) {
+  baseR = r; baseG = g; baseB = b;
+  applyLed(r, g, b);
+}
+
+void updateLedAudio() {
+  // Attaque immediate, retombee lente : sans cette enveloppe la LED
+  // clignoterait sur chaque alternance du signal au lieu de suivre
+  // la dynamique percue.
+  if (peak1.available()) {
+    float p = peak1.read();
+    if (p > audioLevel) audioLevel = p;
+  }
+
+  uint32_t now = millis();
+  if (now - lastLedUpdate < LED_PERIOD_MS) return;
+  float dt = (now - lastLedUpdate) / 1000.0f;
+  lastLedUpdate = now;
+
+  audioLevel *= expf(-dt / 0.12f);          // decroissance ~120 ms
+  if (audioLevel < 0.002f) audioLevel = 0;
+
+  if (!ledAudioEnable) return;
+
+  uint8_t w = (uint8_t)(constrain(audioLevel, 0.0f, 1.0f) * 255.0f + 0.5f);
+  applyLed(max(baseR, w), max(baseG, w), max(baseB, w));
+}
+
+// --- /led_enable <0|1> : active le suivi audio des LED ---
+void cmdLedEnable(int* args, uint8_t count) {
+  if (count < 1) return;
+  ledAudioEnable = (args[0] != 0);
+  if (!ledAudioEnable) {
+    audioLevel = 0;
+    applyLed(baseR, baseG, baseB);          // retour a la couleur manuelle
+  }
+  Serial.print("[led_enable] "); Serial.println(ledAudioEnable ? "ACTIF" : "INACTIF");
+}
+
 void led(int* args, uint8_t count) {
   if (count < 4) return;
 
@@ -1259,7 +1626,7 @@ void led(int* args, uint8_t count) {
   uint8_t g = constrain(args[1], 0, 255) * scale;
   uint8_t b = constrain(args[2], 0, 255) * scale;
 
-  applyLed(r, g, b);
+  setLedBase(r, g, b);
   recordEvent(EV_LED, r, g, b);
 }
 

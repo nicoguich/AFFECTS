@@ -11,6 +11,7 @@ const char* password = "4a4c6468";
 
 // ====== OSC CONFIG ======
 const int localOscPort = 8888;
+uint8_t hostValue=1;
 WiFiUDP Udp;
 // ====== DIP SWITCH CONFIG ======
 // DIP1->GPIO5, DIP2->GPIO4, DIP3->GPIO3, DIP4->GPIO2, DIP5->GPIO1, DIP6->GPIO0
@@ -22,7 +23,7 @@ const uint8_t IP_BASE = 100;
 uint8_t dipValue = 0;
 // ====== PING CONFIG ======
 IPAddress pingIp(192, 168, 2, 10);
-int pingPort = 9102; // recalculé selon le DIP dans setup()
+int pingPort = 9005; // recalculé selon le DIP dans setup()
 uint32_t lastPing = 0;
 const uint32_t pingIntervalMs = 1000;
 // ====== TIMING ======
@@ -62,7 +63,7 @@ void setup() {
   dipValue = readDip();
 //dipValue = 18;
   // Valeur hôte = base 100 + DIP (plage .100 à .163)
-  uint8_t hostValue = IP_BASE + dipValue;
+  hostValue = IP_BASE + dipValue;
 
   Serial.print("Valeur DIP : ");
   Serial.println(dipValue);
@@ -71,7 +72,7 @@ void setup() {
 
   // Adresse IP et port d'envoi calculés depuis le DIP
   IPAddress localIp(192, 168, 2, hostValue);
-  pingPort = 9000 + hostValue;
+  
 
   Serial.print("IP locale : ");
   Serial.println(localIp);
@@ -136,7 +137,9 @@ void sendPing() {
   uint32_t now = millis();
   if (now - lastPing < pingIntervalMs) return;
   lastPing = now;
-  OSCMessage ping("/ping");
+  String adresse = "/ping/" + String(hostValue);
+  OSCMessage ping(adresse.c_str());
+  ping.add((int32_t)1);
   Udp.beginPacket(pingIp, pingPort);
   ping.send(Udp);
   Udp.endPacket();
@@ -144,7 +147,8 @@ void sendPing() {
 
   // etat batterie, envoye au meme rythme que le ping
   if (batPercent >= 0) {
-    OSCMessage bat("/bat");
+    String adresse = "/bat/" + String(hostValue);
+    OSCMessage bat(adresse.c_str());
     bat.add((int32_t)batPercent);
     bat.add((float)batVoltage);
     Udp.beginPacket(pingIp, pingPort);

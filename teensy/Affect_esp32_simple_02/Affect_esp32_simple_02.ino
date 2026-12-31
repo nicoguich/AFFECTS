@@ -42,10 +42,10 @@ const int localOscPort = 8888;
 WiFiUDP Udp;
 
 IPAddress pingIp(192, 168, 2, 10);
-int pingPort = 9102;                  // recalcule selon le DIP dans setup()
+int pingPort = 9005;                  // recalcule selon le DIP dans setup()
 uint32_t lastPing = 0;
 const uint32_t pingIntervalMs = 1000;
-
+uint8_t hostValue =0;
 
 // ====== SERVOS : LEDC pilote directement ======
 // ESP32Servo demande 16 bits de resolution a LEDC. Or le LEDC de l'ESP32-C3
@@ -183,8 +183,8 @@ void setup() {
   for (uint8_t i = 0; i < 6; i++) pinMode(dipPins[i], INPUT_PULLUP);
   delay(10);
   dipValue = readDip();
-  uint8_t hostValue = IP_BASE + dipValue;
-  pingPort = 9000 + hostValue;
+  hostValue = IP_BASE + dipValue;
+ 
 
   Serial.print("DIP="); Serial.print(dipValue);
   Serial.print("  hote="); Serial.print(hostValue);
@@ -245,6 +245,7 @@ void setup() {
 // =====================================================================
 void loop() {
   receiveOsc();
+  updateServoHold();       // reprise du mode quand les /servo cessent
   updateServos();
   sendPing();
   updateTemoin();
@@ -370,6 +371,50 @@ void setServoMode(uint8_t m) {
   }
 
   Serial.print("[mode] "); Serial.println(servoMode);
+}
+
+// ============================================================
+// ======  REPRISE DE MAIN TEMPORAIRE PAR /servo  =============
+// ============================================================
+// Pendant un mode automatique (1 ou 2), une commande /servo prend la
+// main. Des que les /servo cessent pendant servoHoldMs, le mode reprend
+// la main depuis la position atteinte, sans a-coup.
+// L'intensite n'est jamais touchee par /servo : le mode repart donc
+// exactement a la vitesse ou il en etait.
+uint8_t  modeAvantServo = MODE_DIRECT;   // MODE_DIRECT = aucune reprise en attente
+uint32_t servoHoldUntil = 0;
+uint32_t servoHoldMs    = 1000;
+
+// Appele par chaque /servo : memorise le mode a reprendre et repousse
+// l'echeance. Le mode n'est memorise qu'une fois, sinon un second /servo
+// ecraserait la memoire avec MODE_DIRECT.
+void armerRepriseServo() {
+  if ((servoMode == MODE_CALME || servoMode == MODE_NERVEUX) &&
+      modeAvantServo == MODE_DIRECT) {
+    modeAvantServo = servoMode;
+  }
+  if (modeAvantServo != MODE_DIRECT) servoHoldUntil = millis() + servoHoldMs;
+}
+
+void annulerRepriseServo() { modeAvantServo = MODE_DIRECT; }
+
+// Reprise immediate : setServoMode re-amorce deja tout l'etat du
+// generateur depuis la position atteinte, sans fondu dans cette famille.
+void reprendreModeApresServo() {
+  uint8_t m = modeAvantServo;
+  modeAvantServo = MODE_DIRECT;
+  setServoMode(m);
+}
+
+void updateServoHold() {
+  if (modeAvantServo == MODE_DIRECT) return;
+
+  // un changement de mode explicite ou une relecture rendent la reprise caduque
+  if (servoMode != MODE_DIRECT) { modeAvantServo = MODE_DIRECT; return; }
+
+  // comparaison signee : resiste au debordement de millis()
+  if ((int32_t)(millis() - servoHoldUntil) < 0) return;
+  reprendreModeApresServo();
 }
 
 void updateServos() {
@@ -736,7 +781,18 @@ void cmdAmplitude(int* a, uint8_t n);
 void cmdLissage(int* a, uint8_t n);
 void cmdRefresh(int* a, uint8_t n);
 void cmdSetLimit(int* a, uint8_t n);
+// --- /servo_hold <ms> : delai sans /servo avant reprise du mode ---
+void cmdServoHold(int* a, uint8_t n) {
+  if (n < 1) return;
+  servoHoldMs = (uint32_t)constrain(a[0], 100, 30000);
+  Serial.print("[servo_hold] "); Serial.print(servoHoldMs); Serial.println(" ms");
+}
+
 void cmdGetLimit(int* a, uint8_t n);
+void cmdServoHold(int* a, uint8_t n);
+void cmdSetLimitMin(int* a, uint8_t n);
+void cmdSetLimitMax(int* a, uint8_t n);
+void cmdResetLimit(int* a, uint8_t n);
 void cmdRec(int* a, uint8_t n);
 void cmdPlay(int* a, uint8_t n);
 void cmdPlayEnd(int* a, uint8_t n);
@@ -756,6 +812,10 @@ CommandEntry commandTable[] = {
   { "/refresh",   cmdRefresh },
   { "/set_limit", cmdSetLimit },
   { "/get_limit", cmdGetLimit },
+  { "/set_limit_min", cmdSetLimitMin },
+  { "/set_limit_max", cmdSetLimitMax },
+  { "/reset_limit",   cmdResetLimit },
+  { "/servo_hold",    cmdServoHold },
   { "/rec",       cmdRec },
   { "/play",      cmdPlay },
   { "/play_end",  cmdPlayEnd },
@@ -824,7 +884,9 @@ void sendPing() {
 
   if (WiFi.status() != WL_CONNECTED) return;
 
-  OSCMessage ping("/ping");
+    String adresse = "/ping/" + String(hostValue);
+  OSCMessage ping(adresse.c_str());
+    ping.add((int32_t)1);
   Udp.beginPacket(pingIp, pingPort);
   ping.send(Udp);
   Udp.endPacket();
@@ -836,6 +898,7 @@ void sendPing() {
 // ======================     HANDLERS        ==========================
 // =====================================================================
 void cmdServoDirect(int index, int us) {
+  armerRepriseServo();          // prise de main temporaire si on est en mode 1 ou 2
   if (servoMode != MODE_DIRECT) {
     // on reprend la main a partir de la position atteinte, sans saut
     for (int i = 0; i < NSERVOS; i++) servoTarget[i] = lastWritten[i];
@@ -932,6 +995,51 @@ void cmdSetLimit(int* a, uint8_t n) {
   writeServo(s, servoUs[s]);
 }
 
+// --- /set_limit_min [servo] et /set_limit_max [servo] ---
+// Apprentissage par demonstration : on amene l'axe a la position voulue,
+// puis on capture sa largeur d'impulsion courante comme borne.
+void captureLimit(int* a, uint8_t n, bool estMin) {
+  int s = (n >= 1) ? a[0] - 1 : 0;
+  if (s < 0 || s >= NSERVOS) { Serial.println("[limit] servo inconnu"); return; }
+
+  int us = (int)lroundf(lastWritten[s]);
+
+  if (estMin) {
+    if (us >= limitMax[s]) { Serial.println("[limit] position >= max, ignore"); return; }
+    limitMin[s] = us;
+  } else {
+    if (us <= limitMin[s]) { Serial.println("[limit] position <= min, ignore"); return; }
+    limitMax[s] = us;
+  }
+
+  saveLimits();
+  Serial.print("[limit] servo"); Serial.print(s + 1);
+  Serial.print(estMin ? " min=" : " max="); Serial.println(us);
+}
+
+// --- /reset_limit [servo] : rouvre la course complete ---
+// Sans argument, les deux axes sont remis au maximum.
+void cmdResetLimit(int* a, uint8_t n) {
+  int deb = 0, fin = NSERVOS - 1;
+  if (n >= 1) {
+    int s = a[0] - 1;
+    if (s < 0 || s >= NSERVOS) { Serial.println("[limit] servo inconnu"); return; }
+    deb = fin = s;
+  }
+
+  for (int i = deb; i <= fin; i++) {
+    limitMin[i] = US_ABS_MIN;
+    limitMax[i] = US_ABS_MAX;
+  }
+  saveLimits();
+
+  Serial.print("[limit] remises au maximum : ");
+  Serial.print(US_ABS_MIN); Serial.print(" / "); Serial.println(US_ABS_MAX);
+}
+
+void cmdSetLimitMin(int* a, uint8_t n) { captureLimit(a, n, true); }
+void cmdSetLimitMax(int* a, uint8_t n) { captureLimit(a, n, false); }
+
 void cmdGetLimit(int* a, uint8_t n) {
   for (int i = 0; i < NSERVOS; i++) {
     Serial.print("[limit] servo"); Serial.print(i + 1);
@@ -945,6 +1053,7 @@ void cmdRec(int* a, uint8_t n) {
 
   if (a[0] != 0) {
     servoMode     = MODE_DIRECT;
+    annulerRepriseServo();
     seqLength     = 0;
     seqEventCount = 0;
     recording     = true;

@@ -22,7 +22,7 @@ char data[BUFFER_SIZE];
 #define BaudRate      (1000000ul)
 #define ID            (1u)
 #define PIN_led        23
-#define NUMPIXELS 45
+#define NUMPIXELS 150
 
 // ====== DS18B20 CONFIG ======
 #define ONE_WIRE_BUS_1 4
@@ -45,7 +45,7 @@ unsigned char serial_buffer[2000];
 
 // ====== CONFIG ======
 const uint8_t MAX_ARGS = 8;
-const uint8_t MAX_CMD_LEN = 16;
+const uint8_t MAX_CMD_LEN = 24;   // "/reset_limit_mode1" fait 18 caracteres
 
 // ====== BUFFER ======
 char lineBuffer[64];
@@ -123,12 +123,28 @@ int16_t limitMin[NSERVOS] = { 1000, 1000 };
 int16_t limitMax[NSERVOS] = { 2000, 2000 };
 
 #define EE_ADDR   0
-#define EE_MAGIC  0xB742
+#define EE_MAGIC  0xB750   // structure etendue
 struct ServoSettings {
   uint16_t magic;
-  int16_t  mn[NSERVOS];
+  int16_t  mn[NSERVOS];          // limites dures
   int16_t  mx[NSERVOS];
+  int16_t  modeMn[2][NSERVOS];   // limites propres aux modes 1 et 2
+  int16_t  modeMx[2][NSERVOS];
+  float    offset[NSERVOS];      // decalage mecanique de chaque axe
+  float    vref;                 // reference analogique mesuree
+  uint8_t  cells;                // nombre de cellules de la batterie
 };
+
+// Limites propres aux modes automatiques, en plus des limites dures.
+// Index 0 = mode 1 (calme), index 1 = mode 2 (nerveux).
+int16_t modeMin[2][NSERVOS];
+int16_t modeMax[2][NSERVOS];
+
+// Decalage mecanique par axe : permet d'amener le neutre sur 1500 us
+// sans demonter le palonnier.
+#define OFFSET_STEP   5.0f
+#define OFFSET_LIMITE 300.0f
+float servoOffset[NSERVOS];
 
 
 // =====================================================================
@@ -137,20 +153,45 @@ struct ServoSettings {
 // Pont diviseur : 28k entre V+ et A0, 10k entre A0 et GND.
 // Rapport = 10 / (28 + 10) = 0.2632  ->  8.40 V batterie = 2.21 V sur A0.
 #define BAT_PIN            A0
-const float BAT_DIVIDER  = 10.0f / (28.0f + 10.0f);
-const float BAT_ADC_REF  = 3.30f;
+// Pont diviseur : valeurs reelles de CE robot. Donnee materielle, elle ne
+// se regle pas par OSC, contrairement au nombre de cellules (/cell).
+const float BAT_R_HAUT = 28.0f;
+const float BAT_R_BAS  = 10.0f;
+const float BAT_DIVIDER  = BAT_R_BAS / (BAT_R_HAUT + BAT_R_BAS);
+// Reference analogique : reglable par /vref et sauvegardee en EEPROM.
+// Elle absorbe l'ecart de la reference reelle du convertisseur comme les
+// tolerances des resistances du pont : ce sont toutes des erreurs
+// proportionnelles, une seule constante les corrige.
+float batAdcRef = 3.30f;
 const float BAT_ADC_MAX  = 4095.0f;
 const uint32_t BAT_INTERVAL_MS = 1000;
+
+// Lissage temporel de la jauge : 1.0 = valeur brute a chaque lecture,
+// 0.05 = tres amorti (constante de temps d'une vingtaine de secondes).
+// A 1.0 la mesure est immediate, mais elle suit aussi les chutes de
+// tension passageres provoquees par le servo : la jauge peut sauter de
+// plusieurs pourcents pendant un mouvement.
+const float BAT_FILTRE = 1.0f;
 
 float    batVoltage   = 0.0f;
 bool     batFirstRead = true;
 uint32_t lastBatSend  = 0;
 
-// Courbe de decharge LiPo, par paliers de 5 %, valeurs 2S (= 1S x 2).
-const float BAT_CURVE[21] = {
-  6.54f, 7.22f, 7.38f, 7.42f, 7.46f, 7.50f, 7.54f, 7.58f, 7.60f, 7.64f,
-  7.68f, 7.70f, 7.74f, 7.82f, 7.90f, 7.96f, 8.04f, 8.16f, 8.22f, 8.30f, 8.40f
+// Courbe de decharge d'une cellule LiPo au repos, par paliers de 5 %.
+// La relation tension/charge n'est pas lineaire : un simple map() donnerait
+// une jauge fausse sur toute la partie centrale du plateau. Les seuils sont
+// multiplies par le nombre de cellules, ce qui evite deux tables.
+const float BAT_CURVE_CELL[21] = {
+  3.27f, 3.61f, 3.69f, 3.71f, 3.73f, 3.75f, 3.77f, 3.79f, 3.80f, 3.82f,
+  3.84f, 3.85f, 3.87f, 3.91f, 3.95f, 3.98f, 4.02f, 4.08f, 4.11f, 4.15f, 4.20f
 };
+
+// Nombre de cellules : reglable par /cell, sauvegarde en EEPROM, 2 par
+// defaut. Seule la courbe en depend ; les resistances du pont restent une
+// donnee materielle, reglee ci-dessus.
+uint8_t batCells = 2;
+
+float batSeuil(int i) { return BAT_CURVE_CELL[i] * (float)batCells; }
 
 
 // =====================================================================
@@ -219,10 +260,22 @@ void setup() {
 
   // --- batterie ---
   analogReadResolution(12);
-  analogReadAveraging(16);
+  analogReadAveraging(4);             // moyennage materiel : quelques us,
+                                      // supprime le bruit du convertisseur
+                                      // sans introduire de retard
   updateBattery(true);
 
-  loadLimits();
+  loadLimits();        // relit vref et le nombre de cellules
+
+  float vPleineCharge = batSeuil(20) * BAT_DIVIDER;
+  Serial1.print("[bat] "); Serial1.print(batCells);
+  Serial1.print("S, diviseur "); Serial1.print(BAT_DIVIDER, 3);
+  Serial1.print(", pleine charge = ");
+  Serial1.print(vPleineCharge, 2); Serial1.println(" V sur A0");
+  if (vPleineCharge > 3.30f) {
+    Serial1.println("[bat] *** ALERTE : depasse 3.3 V, pont diviseur inadapte ***");
+  }
+  updateBattery(true);   // reamorce la jauge avec le vref relu
   initSequenceStorage();
 
   randomSeed(micros());
@@ -294,7 +347,13 @@ void loadLimits() {
   }
 
   if (!valide) {
-    for (int i = 0; i < NSERVOS; i++) { limitMin[i] = 1000; limitMax[i] = 2000; }
+    for (int i = 0; i < NSERVOS; i++) {
+      limitMin[i] = 1000; limitMax[i] = 2000;
+      servoOffset[i] = 0.0f;
+      for (int m = 0; m < 2; m++) { modeMin[m][i] = 1000; modeMax[m][i] = 2000; }
+    }
+    batAdcRef = 3.30f;
+    batCells  = 2;
     saveLimits();
     Serial1.println("[EEPROM] limites par defaut 1000/2000 us");
     return;
@@ -303,7 +362,21 @@ void loadLimits() {
   for (int i = 0; i < NSERVOS; i++) {
     limitMin[i] = s.mn[i];
     limitMax[i] = s.mx[i];
+    servoOffset[i] = s.offset[i];
+    if (fabsf(servoOffset[i]) > OFFSET_LIMITE) servoOffset[i] = 0.0f;
+    for (int m = 0; m < 2; m++) {
+      modeMin[m][i] = s.modeMn[m][i];
+      modeMax[m][i] = s.modeMx[m][i];
+      if (modeMin[m][i] < US_ABS_MIN || modeMax[m][i] > US_ABS_MAX ||
+          modeMin[m][i] >= modeMax[m][i]) {
+        modeMin[m][i] = 1000; modeMax[m][i] = 2000;
+      }
+    }
   }
+  batAdcRef = s.vref;
+  if (batAdcRef < 2.5f || batAdcRef > 4.0f) batAdcRef = 3.30f;
+  batCells = s.cells;
+  if (batCells < 1 || batCells > 6) batCells = 2;
 
   Serial1.print("[EEPROM] limites : ");
   for (int i = 0; i < NSERVOS; i++) {
@@ -316,26 +389,36 @@ void saveLimits() {
   ServoSettings cur;
   EEPROM.get(EE_ADDR, cur);
 
-  // n'ecrit que si quelque chose a change, pour preserver la flash
-  bool identique = (cur.magic == EE_MAGIC);
-  if (identique) {
-    for (int i = 0; i < NSERVOS; i++) {
-      if (cur.mn[i] != limitMin[i] || cur.mx[i] != limitMax[i]) identique = false;
-    }
-  }
-  if (identique) return;
-
   ServoSettings s;
   s.magic = EE_MAGIC;
-  for (int i = 0; i < NSERVOS; i++) { s.mn[i] = limitMin[i]; s.mx[i] = limitMax[i]; }
-  EEPROM.put(EE_ADDR, s);
+  for (int i = 0; i < NSERVOS; i++) {
+    s.mn[i] = limitMin[i];
+    s.mx[i] = limitMax[i];
+    s.offset[i] = servoOffset[i];
+    for (int m = 0; m < 2; m++) {
+      s.modeMn[m][i] = modeMin[m][i];
+      s.modeMx[m][i] = modeMax[m][i];
+    }
+  }
+  s.vref  = batAdcRef;
+  s.cells = batCells;
 
-  Serial1.println("[EEPROM] limites sauvegardees");
+  // n'ecrit que si quelque chose a change, pour preserver la flash
+  if (memcmp(&cur, &s, sizeof(s)) == 0) return;
+
+  EEPROM.put(EE_ADDR, s);
+  Serial1.println("[EEPROM] reglages sauvegardes");
 }
 
-float centreUs(int i)    { return (limitMin[i] + limitMax[i]) * 0.5f; }
+// Limites effectives d'un mode : intersection des limites dures et des
+// limites propres au mode. Les limites dures restent prioritaires.
+int modeIdx() { return (servoMode == MODE_NERVEUX) ? 1 : 0; }
+float modeMinEff(int i) { return max((int)limitMin[i], (int)modeMin[modeIdx()][i]); }
+float modeMaxEff(int i) { return min((int)limitMax[i], (int)modeMax[modeIdx()][i]); }
+
+float centreUs(int i)    { return (modeMinEff(i) + modeMaxEff(i)) * 0.5f; }
 float demiCourseUs(int i) {
-  return ((limitMax[i] - limitMin[i]) * 0.5f) * (amplitudePct / 100.0f);
+  return ((modeMaxEff(i) - modeMinEff(i)) * 0.5f) * (amplitudePct / 100.0f);
 }
 
 int usToDuty(float us) {
@@ -348,7 +431,11 @@ void writeServo(int i, float us) {
   if (us < limitMin[i]) us = limitMin[i];
   if (us > limitMax[i]) us = limitMax[i];
   lastWritten[i] = us;
-  analogWrite(SERVO_PIN[i], usToDuty(us));
+
+  // L'offset mecanique s'ajoute APRES le bornage : il decale la butee
+  // physique sans modifier la plage logique. Reborne ensuite en absolu.
+  float usP = constrain(us + servoOffset[i], (float)US_ABS_MIN, (float)US_ABS_MAX);
+  analogWrite(SERVO_PIN[i], usToDuty(usP));
 }
 
 
@@ -421,7 +508,10 @@ void updateServos() {
 // ---------- MODE 1 : calme, fluide, organique ----------
 void updateCalme(int i, float dt) {
   float sp   = intensite / 100.0f;
-  float rate = 0.15f + sp * 1.85f;
+  // Le terme quartique n'agit qu'en haut de course : le milieu reste
+  // quasi inchange, mais le maximum passe de 2.0 a 5.0.
+  float sp2  = sp * sp;
+  float rate = 0.15f + 1.85f * sp + 3.0f * sp2 * sp2;
 
   // periodes de base 11 s / 6.8 s / 32 s : rapports non harmoniques, donc
   // le motif ne se repete jamais de facon perceptible
@@ -485,12 +575,12 @@ void updateNerveux(int i, float dt) {
       jerkTarget[i] = lastWritten[i];
     }
 
-    float minI = 750.0f - 660.0f * nv;
-    float maxI = 1900.0f - 1600.0f * nv;
+    float minI = 750.0f - 700.0f * nv;        // 750 ms -> 50 ms
+    float maxI = 1900.0f - 1750.0f * nv;      // 1900 ms -> 150 ms
     nextJerkTime[i] = now + (uint32_t)rndf(minI, maxI);
   }
 
-  float alpha = 1.0f - expf(-dt / (0.16f - 0.13f * nv));
+  float alpha = 1.0f - expf(-dt / (0.16f - 0.145f * nv));   // 160 ms -> 15 ms
   servoUs[i] += (jerkTarget[i] - servoUs[i]) * alpha;
 
   float trTarget = demiCourseUs(i) * 0.05f * nv * rndf(-1.0f, 1.0f);
@@ -504,7 +594,7 @@ void updateNerveux(int i, float dt) {
 // =====================================================================
 void updateBattery(bool force) {
   int raw = analogRead(BAT_PIN);
-  float v = (raw / BAT_ADC_MAX) * BAT_ADC_REF / BAT_DIVIDER;
+  float v = (raw / BAT_ADC_MAX) * batAdcRef / BAT_DIVIDER;
 
   if (batFirstRead || force) {
     batVoltage   = v;
@@ -512,17 +602,17 @@ void updateBattery(bool force) {
   } else {
     // filtrage lent : les servos provoquent des chutes de tension breves
     // qui feraient sauter la jauge de plusieurs pourcents a chaque geste
-    batVoltage += (v - batVoltage) * 0.05f;
+    batVoltage += (v - batVoltage) * BAT_FILTRE;
   }
 }
 
 int batteryPercent() {
-  if (batVoltage <= BAT_CURVE[0])  return 0;
-  if (batVoltage >= BAT_CURVE[20]) return 100;
+  if (batVoltage <= batSeuil(0))  return 0;
+  if (batVoltage >= batSeuil(20)) return 100;
 
   for (int i = 0; i < 20; i++) {
-    if (batVoltage < BAT_CURVE[i + 1]) {
-      float t = (batVoltage - BAT_CURVE[i]) / (BAT_CURVE[i + 1] - BAT_CURVE[i]);
+    if (batVoltage < batSeuil(i + 1)) {
+      float t = (batVoltage - batSeuil(i)) / (batSeuil(i + 1) - batSeuil(i));
       return (int)((i + t) * 5.0f + 0.5f);
     }
   }
@@ -751,6 +841,20 @@ CommandEntry commandTable[] = {
   { "/amplitude", ARG_INT, .intHandler = cmdAmplitude },
   { "/set_limit", ARG_INT, .intHandler = cmdSetLimit },
   { "/get_limit", ARG_INT, .intHandler = cmdGetLimit },
+  { "/set_limit_min", ARG_INT, .intHandler = cmdSetLimitMin },
+  { "/set_limit_max", ARG_INT, .intHandler = cmdSetLimitMax },
+  { "/reset_limit",   ARG_INT, .intHandler = cmdResetLimit },
+  { "/limit_min_mode1", ARG_INT, .intHandler = cmdLimitMinMode1 },
+  { "/limit_max_mode1", ARG_INT, .intHandler = cmdLimitMaxMode1 },
+  { "/reset_limit_mode1", ARG_INT, .intHandler = cmdResetLimitMode1 },
+  { "/limit_min_mode2", ARG_INT, .intHandler = cmdLimitMinMode2 },
+  { "/limit_max_mode2", ARG_INT, .intHandler = cmdLimitMaxMode2 },
+  { "/reset_limit_mode2", ARG_INT, .intHandler = cmdResetLimitMode2 },
+  { "/offset_plus",  ARG_INT, .intHandler = cmdOffsetPlus },
+  { "/offset_moins", ARG_INT, .intHandler = cmdOffsetMoins },
+  { "/vref", ARG_FLOAT, .floatHandler = cmdVref },
+  { "/cell", ARG_INT, .intHandler = cmdCell },
+  { "/bat_info", ARG_INT, .intHandler = cmdBatInfo },
 
   { "/rec",       ARG_INT, .intHandler = cmdRec },
   { "/play",      ARG_INT, .intHandler = cmdPlay },
@@ -910,6 +1014,169 @@ void cmdSetLimit(int* args, uint8_t count) {
   servoUs[n]    = constrain(servoUs[n],    (float)mn, (float)mx);
   jerkTarget[n] = constrain(jerkTarget[n], (float)mn, (float)mx);
   writeServo(n, servoUs[n]);
+}
+
+// --- /set_limit_min [servo] et /set_limit_max [servo] ---
+// Apprentissage par demonstration : on amene l'axe a la position voulue,
+// puis on capture sa largeur d'impulsion courante comme borne.
+void captureLimit(int* args, uint8_t count, bool estMin) {
+  int n = (count >= 1) ? args[0] - 1 : 0;
+  if (n < 0 || n >= NSERVOS) { Serial1.println("[limit] servo inconnu"); return; }
+
+  int us = (int)lroundf(lastWritten[n]);
+
+  if (estMin) {
+    if (us >= limitMax[n]) { Serial1.println("[limit] position >= max, ignore"); return; }
+    limitMin[n] = us;
+  } else {
+    if (us <= limitMin[n]) { Serial1.println("[limit] position <= min, ignore"); return; }
+    limitMax[n] = us;
+  }
+
+  saveLimits();
+  Serial1.print("[limit] servo"); Serial1.print(n + 1);
+  Serial1.print(estMin ? " min=" : " max="); Serial1.println(us);
+}
+
+// --- /reset_limit [servo] : rouvre la course complete ---
+// Sans argument, les deux axes sont remis au maximum.
+void cmdResetLimit(int* args, uint8_t count) {
+  int deb = 0, fin = NSERVOS - 1;
+  if (count >= 1) {
+    int n = args[0] - 1;
+    if (n < 0 || n >= NSERVOS) { Serial1.println("[limit] servo inconnu"); return; }
+    deb = fin = n;
+  }
+
+  for (int i = deb; i <= fin; i++) {
+    limitMin[i] = US_ABS_MIN;
+    limitMax[i] = US_ABS_MAX;
+  }
+  saveLimits();
+
+  Serial1.print("[limit] remises au maximum : ");
+  Serial1.print(US_ABS_MIN); Serial1.print(" / "); Serial1.println(US_ABS_MAX);
+}
+
+void cmdSetLimitMin(int* args, uint8_t count) { captureLimit(args, count, true); }
+void cmdSetLimitMax(int* args, uint8_t count) { captureLimit(args, count, false); }
+
+// ============================================================
+// ====  LIMITES DE MODE / OFFSET / VREF / CELLULES  ==========
+// ============================================================
+
+// --- /limit_min_modeN [servo] et /limit_max_modeN [servo] ---
+// Apprentissage par demonstration, comme /set_limit_min : on amene l'axe
+// a la position voulue puis on capture sa largeur d'impulsion courante.
+// Ces bornes s'appliquent EN PLUS des limites dures.
+void captureModeLimit(int* args, uint8_t count, int mode, bool estMin) {
+  int m = mode - 1;
+  int n = (count >= 1) ? args[0] - 1 : 0;
+  if (m < 0 || m > 1) return;
+  if (n < 0 || n >= NSERVOS) { Serial1.println("[limit] servo inconnu"); return; }
+
+  int us = (int)lroundf(lastWritten[n]);
+
+  if (estMin) {
+    if (us >= modeMax[m][n]) { Serial1.println("[limit] position >= max du mode, ignore"); return; }
+    modeMin[m][n] = us;
+  } else {
+    if (us <= modeMin[m][n]) { Serial1.println("[limit] position <= min du mode, ignore"); return; }
+    modeMax[m][n] = us;
+  }
+
+  saveLimits();
+  Serial1.print("[limit] servo"); Serial1.print(n + 1);
+  Serial1.print(" mode"); Serial1.print(mode);
+  Serial1.print(estMin ? " min=" : " max="); Serial1.println(us);
+}
+
+void cmdLimitMinMode1(int* a, uint8_t n) { captureModeLimit(a, n, 1, true);  }
+void cmdLimitMaxMode1(int* a, uint8_t n) { captureModeLimit(a, n, 1, false); }
+void cmdLimitMinMode2(int* a, uint8_t n) { captureModeLimit(a, n, 2, true);  }
+void cmdLimitMaxMode2(int* a, uint8_t n) { captureModeLimit(a, n, 2, false); }
+
+// --- /reset_limit_modeN [servo] : sans argument, tous les axes ---
+void resetModeLimit(int* args, uint8_t count, int mode) {
+  int m = mode - 1;
+  if (m < 0 || m > 1) return;
+
+  int deb = 0, fin = NSERVOS - 1;
+  if (count >= 1) {
+    int n = args[0] - 1;
+    if (n < 0 || n >= NSERVOS) { Serial1.println("[limit] servo inconnu"); return; }
+    deb = fin = n;
+  }
+
+  for (int i = deb; i <= fin; i++) { modeMin[m][i] = US_ABS_MIN; modeMax[m][i] = US_ABS_MAX; }
+  saveLimits();
+  Serial1.print("[limit] mode"); Serial1.print(mode);
+  Serial1.println(" remis au maximum");
+}
+
+void cmdResetLimitMode1(int* a, uint8_t n) { resetModeLimit(a, n, 1); }
+void cmdResetLimitMode2(int* a, uint8_t n) { resetModeLimit(a, n, 2); }
+
+// --- /offset_plus [servo] et /offset_moins [servo] ---
+// Chaque message decale la sortie physique d'un cran, sans toucher a la
+// plage logique : sert a amener mecaniquement le neutre sur 1500 us.
+void reglerOffset(int* args, uint8_t count, float delta) {
+  int n = (count >= 1) ? args[0] - 1 : 0;
+  if (n < 0 || n >= NSERVOS) { Serial1.println("[offset] servo inconnu"); return; }
+
+  servoOffset[n] = constrain(servoOffset[n] + delta, -OFFSET_LIMITE, OFFSET_LIMITE);
+  saveLimits();
+  writeServo(n, servoUs[n]);        // applique immediatement
+
+  Serial1.print("[offset] servo"); Serial1.print(n + 1);
+  Serial1.print(" = "); Serial1.println(servoOffset[n], 1);
+}
+
+void cmdOffsetPlus(int* a, uint8_t n)  { reglerOffset(a, n, +OFFSET_STEP); }
+void cmdOffsetMoins(int* a, uint8_t n) { reglerOffset(a, n, -OFFSET_STEP); }
+
+// --- /vref <tension> : reference analogique du convertisseur ---
+// Se calcule par regle de trois : vref x (tension reelle / tension lue).
+void cmdVref(float* a, uint8_t n) {
+  if (n < 1) return;
+  float v = a[0];
+  if (v < 2.5f || v > 4.0f) { Serial1.println("[vref] hors plage 2.5 - 4.0"); return; }
+  batAdcRef = v;
+  saveLimits();
+  Serial1.print("[vref] "); Serial1.println(batAdcRef, 3);
+}
+
+// --- /cell <1..6> : nombre de cellules de la batterie ---
+// Seule la courbe de decharge en depend : les resistances du pont sont
+// une donnee materielle et restent des constantes en tete de fichier.
+void cmdCell(int* a, uint8_t n) {
+  if (n < 1) return;
+  int c = a[0];
+  if (c < 1 || c > 6) { Serial1.println("[cell] hors plage 1 - 6"); return; }
+  batCells = (uint8_t)c;
+  saveLimits();
+  Serial1.print("[cell] "); Serial1.print(batCells);
+  Serial1.print("S, pleine charge = "); Serial1.print(batSeuil(20) * BAT_DIVIDER, 2);
+  Serial1.println(" V sur l'entree analogique");
+}
+
+// --- /bat_info : diagnostic de la chaine de mesure batterie ---
+// Affiche la valeur brute du convertisseur et la tension reellement
+// presente sur la broche, avant toute mise a l'echelle.
+void cmdBatInfo(int* a, uint8_t n) {
+  int raw = analogRead(BAT_PIN);
+  float vPin = (raw / BAT_ADC_MAX) * batAdcRef;
+
+  Serial1.print("[bat] brut=");      Serial1.print(raw);
+  Serial1.print("/4095  broche=");   Serial1.print(vPin, 3);
+  Serial1.print(" V  batterie=");    Serial1.print(vPin / BAT_DIVIDER, 2);
+  Serial1.print(" V  soit ");        Serial1.print(batteryPercent());
+  Serial1.println(" %");
+  Serial1.print("      config: ");   Serial1.print(batCells);
+  Serial1.print("S  R=");            Serial1.print(BAT_R_HAUT, 0);
+  Serial1.print("k/");               Serial1.print(BAT_R_BAS, 0);
+  Serial1.print("k  rapport=");      Serial1.print(BAT_DIVIDER, 3);
+  Serial1.print("  vref=");          Serial1.println(batAdcRef, 3);
 }
 
 void cmdGetLimit(int* args, uint8_t count) {
