@@ -1,0 +1,23 @@
+to do AFFECTS :
+
+impression 3d :
+
+palonnier boulettes toute les tailles
+faire palonnier alu pour grande boulette
+refaire accroche palonnier petite boulette
+
+faire tête boulette avec embase pour le palonnier
+
+
+refaire chassis pour grande flaque
+découpe de plaque alu pour chassis
+acheter jeux de nouveaux roulement libre pour la petite roue
+
+
+mettre a jour GitHub
+list matériel
+
+dessiner/imprimer capot pour alimentation
+
+
+refaire un code de frisson pour les boulettes avec un paramètre de durée
